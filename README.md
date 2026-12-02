@@ -1,6 +1,12 @@
-# herdr-claude-usage
+# Herdr Claude Usage Widget
 
 How much of your Claude limits your agents are using, inside the [Herdr](https://herdr.dev) desktop app.
+
+Based on [cunderw/herdr-claude-usage](https://github.com/cunderw/herdr-claude-usage), with a sidebar widget added:
+
+- **Usage strip** above Settings, always visible: **CONTEXT** (the focused agent's context window, e.g. `325K / 1M`), **5-HOUR**, **WEEKLY** and any per-model weekly limit as bars. When the sidebar is narrow it drops the heading and shows thin bars with tooltips.
+- **"Claude usage" button** under Settings: opens the panel as a popup right beside the sidebar; click again to close it.
+- **Panel without costs**: the panel (button and `ctrl-b y`) shows agents and limits only. The popup (`ctrl-b u`) keeps the full cost breakdown.
 
 ![Claude usage in Herdr: the popup's forecast turning red, the top spender's Interrupt button armed, then the panel with the 7-day chart](demo.gif)
 
@@ -16,11 +22,13 @@ How much of your Claude limits your agents are using, inside the [Herdr](https:/
 ## Install
 
 ```sh
-git clone https://github.com/cunderw/herdr-claude-usage
-./herdr-claude-usage/install.sh
+git clone https://github.com/bunyonline/Herdr_Claude_Usage_Widget
+./Herdr_Claude_Usage_Widget/install.sh --sidebar
 ```
 
-Then merge `keys.json` into `~/.config/herdr-app/keys.json`, or bind the keys you like.
+Then merge `keys.json` into `~/.config/herdr-app/keys.json`, or bind the keys you like, and switch to the **my-main** layout (`cmd-shift-L`) for the sidebar strip and button. Leave out `--sidebar` to install only the mod.
+
+The sidebar pieces are copies of Herdr's own `main` layout and `workspace-chrome` mod (from Herdr 0.1.18), in `herdr/`. Herdr resets edits to its shipped files, which is why they're installed under new names. After a Herdr update changes those originals, the copies may need refreshing.
 
 `install.sh` copies the mod into `~/.config/herdr-app/mods/claude-usage`, because a symlinked mod folder doesn't draw its icons. Run it again after pulling.
 

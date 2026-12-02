@@ -1,7 +1,7 @@
 // Drawing. Everything here reads shared(KEY) and the live agents(); nothing polls.
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, run, shared, theme, closeOverlay, notify } from "herdr";
+import { agents, run, shared, theme, closeOverlay, notify, focused, fonts, layout } from "herdr";
 import { KEY, MOD, interrupt, isClaude, parseTime, until } from "./data.js";
 import { clock } from "./forecast.js";
 import { AS_OF, modelName } from "./pricing.js";
@@ -214,13 +214,13 @@ function agentDetail(u) {
   return `${model}in ${tokens(u.input)} · out ${tokens(u.output)} · cache ${tokens(u.read)} read, ${tokens(u.write)} write`;
 }
 
-function agentRow(a, t, wide, overlay, top, ui) {
+function agentRow(a, t, wide, overlay, top, ui, costs = true) {
   const u = a.usage;
   const hot = top?.address === a.address;
   const where = [a.space_name, a.tab_name].filter(Boolean).join(" / ");
   const sub = a.remote ? "on another machine: no local transcript"
     : u ? agentDetail(u) : "session not found yet";
-  const price = u ? (u.unpriced ? `${usd(u.cost)}+` : usd(u.cost)) : "";
+  const price = u && costs ? (u.unpriced ? `${usd(u.cost)}+` : usd(u.cost)) : "";
   return h_flex().id(`agent-${a.address}`).gap(8).px(8).py(wide ? 6 : 5).rounded(7).items_start()
     .when(a.focused && !hot, (el) => el.bg(t.selected))
     .when(hot, (el) => el.bg(t.ansi3 + "14").border(1).border_color(t.ansi3 + "59"))
@@ -235,7 +235,7 @@ function agentRow(a, t, wide, overlay, top, ui) {
     .child(v_flex().flex_none().pt(1).gap(3).items_end()
       .child(div().text_size(13).font_medium().text_color(t.foreground).child(price))
       .when(hot, (el) => el
-        .child(div().text_size(11).font_medium().text_color(t.ansi3).child(`top spender · ${usd(top.perMin)}/min`))
+        .when(costs, (el) => el.child(div().text_size(11).font_medium().text_color(t.ansi3).child(`top spender · ${usd(top.perMin)}/min`)))
         .child(stopButton(a, t, ui))));
 }
 
@@ -286,14 +286,10 @@ export function panel(ui) {
     v_flex().id("panel-scroll").size_full().overflow_y_scrollbar().p(12).gap(10)
       .child(header(s, t))
       .child(v_flex().gap(8).children(quotaRows(s?.quota, t, false)))
-      .child(section("Today", t))
-      .child(today(s, t, false))
-      .when(Boolean(s?.history?.length), (el) => el.child(section("Last 7 days", t)).child(week(s, t, 36)))
       .child(section(`Agents (${rows.length})`, t))
       .child(v_flex().id("agents").gap(1).children(
-        rows.length ? rows.map((a) => agentRow(a, t, false, null, s?.top, ui))
-          : [div().px(8).text_size(12).text_color(t.dim).child("No Claude Code agents running.")]))
-      .child(footnote(t)));
+        rows.length ? rows.map((a) => agentRow(a, t, false, null, s?.top, ui, false))
+          : [div().px(8).text_size(12).text_color(t.dim).child("No Claude Code agents running.")])));
 }
 
 /** A floating block in a layout: the limits as rows whose percentage sits on the
@@ -319,4 +315,62 @@ export function drawer(place) {
       .child(h_flex().w(36).flex_none().justify_center().child(status(a, t)))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(a.title || a.address))
       .child(div().flex_none().text_size(11.5).text_color(t.foreground).child(usd(a.usage.cost)))));
+}
+
+// ---- The sidebar strip: context, then each limit, as labelled bars ----
+// Colors and type are the person's own design (Figma "Claude Usage Panel").
+const STRIP = { track: "#696969", context: "#0087cb", five_hour: "#8b3100b3", seven_day: "#a400e5", other: "#9c0085", text: "#ffffff" };
+let stripFont;
+function gohu() {
+  if (stripFont === undefined) {
+    const all = fonts();
+    stripFont = ["GohuFont 14 Nerd Font", "GohuFont 14 Nerd Font Mono"].find((f) => all.includes(f)) ?? null;
+  }
+  return stripFont;
+}
+const shortTokens = (n) => tokens(n).replace(/\.0(?=[KMB]$)/, "");
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const c of node?.children ?? []) { const f = findNode(c, id); if (f) return f; }
+  return null;
+}
+
+function stripBar(id, label, value, pct, color, font, slim) {
+  const p = Math.max(0, Math.min(100, pct ?? 0));
+  const h = slim ? 6 : 16;
+  const el = div().id(id).relative().h(h).w_full().flex_none().rounded(h / 2).bg(STRIP.track).overflow_hidden()
+    .when(p > 0, (el) => el.child(div().id(`${id}-fill`).absolute().top(0).left(0).h_full().w(`${p}%`).min_w(h).rounded(h / 2).bg(color)
+      .transition("width", { duration: 450, easing: "ease-out" })));
+  if (slim) return el.tooltip(`${label.toLowerCase()} ${value}`);
+  return el.child(h_flex().id(`${id}-text`).relative().size_full().px(6).items_center().justify_between()
+    .text_size(10).text_color(STRIP.text).when(Boolean(font), (x) => x.font_family(font))
+    .child(div().child(label)).child(div().child(value)));
+}
+
+/** The agent whose context the strip shows: the focused one, else the one that replied last. */
+function contextAgent(s) {
+  const rows = agentRows(s).filter((a) => a.usage?.context != null);
+  const here = focused()?.agent;
+  return rows.find((a) => a.address === here) ?? rows.sort((a, b) => (b.usage.contextAt ?? 0) - (a.usage.contextAt ?? 0))[0] ?? null;
+}
+
+export function strip() {
+  const t = theme();
+  const s = shared(KEY);
+  const font = gohu();
+  const slim = (findNode(layout(), "sidebar")?.size?.px ?? 268) < 160;
+  const a = contextAgent(s);
+  const u = a?.usage;
+  const bars = [stripBar("s-context", "CONTEXT", u ? `${shortTokens(u.context)} / ${shortTokens(u.window)}` : "–",
+    u ? (u.context / u.window) * 100 : 0, STRIP.context, font, slim)];
+  for (const w of s?.quota?.windows ?? []) {
+    const label = w.key === "five_hour" ? "5-HOUR" : w.key === "seven_day" ? "WEEKLY" : w.label.replace(/ weekly$/i, "").toUpperCase();
+    bars.push(stripBar(`s-${w.key}`, label, `${Math.round(w.pct)}%`, w.pct, STRIP[w.key] ?? STRIP.other, font, slim));
+  }
+  const claude = agents().find(isClaude);
+  return v_flex().id("root").size_full().bg(t.chrome).px(slim ? 10 : 12).pt(8).pb(10).gap(8)
+    .when(!slim, (el) => el.child(h_flex().id("s-head").h(14).flex_none().items_center().gap(6).pl(1)
+      .child(claude?.program?.icon && !claude.program.tint ? image(claude.program.icon).w(14).h(14).flex_none() : svg(ICON("sparkle")).size(14).flex_none().text_color(t.ansi3))
+      .child(div().text_size(10).text_color(STRIP.text).when(Boolean(font), (x) => x.font_family(font)).child("CLAUDE USAGE"))))
+    .children(bars);
 }

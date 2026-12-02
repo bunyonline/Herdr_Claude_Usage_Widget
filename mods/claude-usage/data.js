@@ -42,6 +42,9 @@ export const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()
 // The endpoint writes six fractional digits; keep three so any Date parser takes it.
 export const parseTime = (s) => (s ? new Date(String(s).replace(/(\.\d{3})\d+/, "$1")).getTime() : null);
 
+// Context window by model: 1M on current models, 200K on Haiku 4.5 and older ones.
+const SMALL_CONTEXT = /claude-(haiku-4|opus-4-[015]|sonnet-4-[05]|opus-4$|sonnet-4$|opus-4-\d{8}|sonnet-4-\d{8}|3)/;
+export const contextWindow = (model) => (model && SMALL_CONTEXT.test(model) ? 200000 : 1000000);
 export const isClaude = (a) => a.app === "claude-code" || a.program?.key === "claude";
 
 async function config() {
@@ -152,10 +155,12 @@ export class Collector {
         if (!path.endsWith(`/${r.session}.jsonl`) && !path.includes(`/${r.session}/subagents/`)) continue;
         u.files++;
         if (!path.includes("/subagents/") && f.model) u.model = f.model;
+        if (!path.includes("/subagents/") && f.ctx) { u.context = f.ctx.t; u.contextAt = f.ctx.at; }
         for (const d of Object.values(f.days)) for (const t of Object.values(d)) { add(u, t); u.unpriced ||= t.unpriced; }
         for (const [, usd] of f.recent) u.recent += usd;
       }
       u.cost = round(u.cost); u.recent = round(u.recent);
+      if (u.context != null) u.window = Math.max(contextWindow(u.model), u.context);
       usage[r.address] = u;
     }
     // The agent spending most in the last 15 minutes, if any is spending at all.
@@ -270,6 +275,8 @@ export class Collector {
       const t = (d[model] ??= { cost: 0, input: 0, output: 0, read: 0, w5: 0, w1: 0, replies: 0, unpriced: false });
       t.cost += usd ?? 0; t.unpriced ||= usd === null;
       t.input += input; t.output += output; t.read += read; t.w5 += w5; t.w1 += w1; t.replies++;
+      // How full the context is after this reply: what it read plus what it wrote.
+      if (!f.ctx || when >= f.ctx.at) f.ctx = { t: input + read + w5 + w1 + output, at: when };
       if (usd && now - when < RECENT) f.recent.push([when, usd]);
     }
   }
@@ -282,9 +289,9 @@ export class Collector {
     this.cache = r?.code === 0 ? r.stdout : null;
     let c = null;
     try { c = this.cache ? JSON.parse(this.cache) : null; } catch {}
-    if (c?.v !== 1 || c.root !== root) return;
+    if (c?.v !== 2 || c.root !== root) return; // v2 adds each transcript's context size
     for (const [p, f] of Object.entries(c.files ?? {})) {
-      this.files.set(p, { offset: f.o, lastId: f.i, model: f.m, days: f.d ?? {}, recent: f.r ?? [] });
+      this.files.set(p, { offset: f.o, lastId: f.i, model: f.m, days: f.d ?? {}, recent: f.r ?? [], ctx: f.c ?? null });
     }
   }
 
@@ -292,8 +299,8 @@ export class Collector {
     if (!this.cacheRoot) return;
     const path = `${appHome()}/claude-usage.cache.json`;
     const files = {};
-    for (const [p, f] of this.files) files[p] = { o: f.offset, i: f.lastId, m: f.model, d: f.days, r: f.recent };
-    const text = JSON.stringify({ v: 1, root: this.cacheRoot, files });
+    for (const [p, f] of this.files) files[p] = { o: f.offset, i: f.lastId, m: f.model, d: f.days, r: f.recent, c: f.ctx ?? null };
+    const text = JSON.stringify({ v: 2, root: this.cacheRoot, files });
     try {
       await writeTextFile(path, text, this.cache ?? null);
     } catch {
