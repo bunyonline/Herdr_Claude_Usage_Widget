@@ -5,6 +5,8 @@ How much of your Claude limits your agents are using, inside the [Herdr](https:/
 Based on [cunderw/herdr-claude-usage](https://github.com/cunderw/herdr-claude-usage), with a sidebar widget added:
 
 - **Usage strip** above Settings, always visible: **CONTEXT** (the focused agent's context window, e.g. `325K / 1M`), **5-HOUR**, **WEEKLY** and any per-model weekly limit as bars. When the sidebar is narrow it drops the heading and shows thin bars with tooltips.
+  - Limit bars are green under 50%, yellow from 50% and red from 80%. The 5-hour bar shows the time until it resets.
+  - The CONTEXT bar has a line where the agent should next auto-compact. It follows `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `--autocompact`, `modelSettings.<model>.autoCompactWindow` and `autoCompactWindow` (user, project and local settings), else Claude Code's default (400K on 1M models). Claude Code doesn't document the exact trigger; the line sits about 33K below the window, which fits the docs' examples, so treat it as approximate.
 - **"Claude usage" button** under Settings: opens the panel as a popup right beside the sidebar; click again to close it.
 - **Panel without costs**: the panel (button and `ctrl-b y`) shows agents and limits only. The popup (`ctrl-b u`) keeps the full cost breakdown.
 

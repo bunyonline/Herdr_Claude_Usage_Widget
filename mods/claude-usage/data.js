@@ -45,6 +45,43 @@ export const parseTime = (s) => (s ? new Date(String(s).replace(/(\.\d{3})\d+/, 
 // Context window by model: 1M on current models, 200K on Haiku 4.5 and older ones.
 const SMALL_CONTEXT = /claude-(haiku-4|opus-4-[015]|sonnet-4-[05]|opus-4$|sonnet-4$|opus-4-\d{8}|sonnet-4-\d{8}|3)/;
 export const contextWindow = (model) => (model && SMALL_CONTEXT.test(model) ? 200000 : 1000000);
+
+// Where Claude Code auto-compacts (code.claude.com/docs/en/model-config, "Set the
+// auto-compact window"). The window comes from, highest first: the
+// CLAUDE_CODE_AUTO_COMPACT_WINDOW env var, --autocompact, modelSettings.<model>.
+// autoCompactWindow, then autoCompactWindow (local > project > user settings), else
+// "auto": 400K on 1M models, 200K on others. Capped at the model's window. The docs'
+// examples (400K -> ~367K, 1M -> ~967K) put the trigger about 33K below the window.
+const COMPACT_MARGIN = 33000;
+function compactTokens(v) {
+  if (typeof v === "number") return v;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*$/.exec(String(v ?? ""));
+  if (!m) return null;
+  const n = Number(m[1]);
+  return m[2] ? n * (/k/i.test(m[2]) ? 1e3 : 1e6) : n;
+}
+export function compactPoint({ model, window, env = {}, flag = null, settings = [] }) {
+  if (env.DISABLE_AUTO_COMPACT === "1" || env.DISABLE_COMPACT === "1") return null;
+  let enabled = true, chosen = null;
+  for (const s of settings) { // lowest precedence first
+    if (typeof s?.autoCompactEnabled === "boolean") enabled = s.autoCompactEnabled;
+    const v = s?.modelSettings?.[model]?.autoCompactWindow ?? s?.autoCompactWindow;
+    if (v != null && v !== "auto") chosen = compactTokens(v);
+    else if (v === "auto") chosen = null;
+  }
+  if (!enabled) return null;
+  // A bare 100-1000 on the flag means thousands; the env var takes plain tokens.
+  const f = flag == null || flag === "auto" ? null : /^\d+$/.test(flag) && +flag <= 1000 ? +flag * 1000 : compactTokens(flag);
+  if (flag != null) chosen = f;
+  if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) chosen = compactTokens(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) ?? chosen;
+  const native = env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? Math.min(window, 200000) : window;
+  const win = Math.min(chosen != null && chosen >= 100000 ? chosen : native >= 1000000 ? 400000 : native, native);
+  let at = win - COMPACT_MARGIN;
+  const pct = Number(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE);
+  if (pct >= 1 && pct <= 100) at = Math.min(at, (win * pct) / 100);
+  return Math.max(0, Math.round(at));
+}
+
 export const isClaude = (a) => a.app === "claude-code" || a.program?.key === "claude";
 
 async function config() {
@@ -86,6 +123,8 @@ export class Collector {
   constructor() {
     this.files = new Map();    // path -> { offset, lastId, model, days: { date: { model: totals } }, recent: [[ms, usd]] }
     this.sessions = new Map(); // address -> { session, how }
+    this.pids = new Map(); // address -> Claude Code's pid
+    this.procs = new Map(); // pid -> { env, flag }
     this.busy = false;
     this.cache = undefined;    // the cache file's text as last read or written
     this.cacheRoot = null;
@@ -161,6 +200,11 @@ export class Collector {
       }
       u.cost = round(u.cost); u.recent = round(u.recent);
       if (u.context != null) u.window = Math.max(contextWindow(u.model), u.context);
+      if (u.window) {
+        const settings = await this.settingsFor(cfg, r.cwd);
+        const proc = await this.proc(r.pid);
+        u.compactAt = compactPoint({ model: u.model, window: u.window, env: proc.env, flag: proc.flag, settings });
+      }
       usage[r.address] = u;
     }
     // The agent spending most in the last 15 minutes, if any is spending at all.
@@ -192,6 +236,34 @@ export class Collector {
 
   // Which session each Claude Code agent is in. The terminal's foreground process
   // is Claude Code itself, and Claude Code records its session under its pid.
+  /** User, project and local settings, lowest precedence first. */
+  async settingsFor(cfg, cwd) {
+    const read = async (path) => {
+      const text = await readTextFile(path).catch(() => null);
+      try { return text ? JSON.parse(text) : null; } catch { return null; }
+    };
+    const files = [`${cfg.claude}/settings.json`];
+    if (cwd) files.push(`${cwd}/.claude/settings.json`, `${cwd}/.claude/settings.local.json`);
+    return (await Promise.all(files.map(read))).filter(Boolean);
+  }
+
+  /** A Claude Code process's compaction env vars and --autocompact flag; fixed for its life. */
+  async proc(pid) {
+    if (!pid) return { env: {}, flag: null };
+    if (this.procs.has(pid)) return this.procs.get(pid);
+    const r = await exec("ps", ["eww", "-o", "command=", "-p", String(pid)]).catch(() => null);
+    const line = r?.stdout ?? "";
+    const env = {};
+    for (const k of ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "CLAUDE_CODE_DISABLE_1M_CONTEXT"]) {
+      const m = new RegExp(`(?:^|\\s)${k}=(\\S*)`).exec(line);
+      if (m) env[k] = m[1];
+    }
+    const flag = /--autocompact[= ](\S+)/.exec(line)?.[1] ?? null;
+    const out = { env, flag };
+    if (r) this.procs.set(pid, out);
+    return out;
+  }
+
   async agentSessions(cfg) {
     if (cfg.demo) {
       const text = await readTextFile(cfg.demo + "/agents.json").catch(() => null);
@@ -218,7 +290,8 @@ export class Collector {
         if (newest) found = { session: newest, how: "folder" };
       }
       if (found) this.sessions.set(a.address, found);
-      out.push({ address: a.address, session: found?.session ?? null, how: found?.how ?? null });
+      if (found?.how === "pid") this.pids.set(a.address, fg.pid);
+      out.push({ address: a.address, session: found?.session ?? null, how: found?.how ?? null, pid: this.pids.get(a.address) ?? null, cwd: cwd ?? null });
     }
     return out;
   }

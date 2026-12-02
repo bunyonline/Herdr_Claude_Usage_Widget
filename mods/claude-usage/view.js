@@ -319,7 +319,9 @@ export function drawer(place) {
 
 // ---- The sidebar strip: context, then each limit, as labelled bars ----
 // Colors and type are the person's own design (Figma "Claude Usage Panel").
-const STRIP = { track: "#696969", context: "#0087cb", five_hour: "#8b3100b3", seven_day: "#a400e5", other: "#9c0085", text: "#ffffff" };
+const STRIP = { track: "#696969", context: "#0087cb", ok: "#1f9d55", warn: "#d4a106", high: "#d63c3c", text: "#ffffff", dim: "#ffffffb3", mark: "#ffffffd9" };
+// Limit bars: green under 50%, yellow from 50%, red from 80%.
+const limitColor = (pct) => (pct >= 80 ? STRIP.high : pct >= 50 ? STRIP.warn : STRIP.ok);
 let stripFont;
 function gohu() {
   if (stripFont === undefined) {
@@ -335,16 +337,21 @@ function findNode(node, id) {
   return null;
 }
 
-function stripBar(id, label, value, pct, color, font, slim) {
+function stripBar(id, label, value, pct, color, font, slim, note = "", mark = null) {
   const p = Math.max(0, Math.min(100, pct ?? 0));
   const h = slim ? 6 : 16;
   const el = div().id(id).relative().h(h).w_full().flex_none().rounded(h / 2).bg(STRIP.track).overflow_hidden()
     .when(p > 0, (el) => el.child(div().id(`${id}-fill`).absolute().top(0).left(0).h_full().w(`${p}%`).min_w(h).rounded(h / 2).bg(color)
-      .transition("width", { duration: 450, easing: "ease-out" })));
-  if (slim) return el.tooltip(`${label.toLowerCase()} ${value}`);
+      .transition("width", { duration: 450, easing: "ease-out" })))
+    // A thin line where something happens next (the context bar: auto-compaction).
+    .when(mark != null && mark > 0 && mark < 100, (el) => el.child(div().id(`${id}-mark`).absolute().top(0).h_full().w(2).left(`${mark}%`).bg(STRIP.mark)));
+  if (slim) return el.tooltip(`${label.toLowerCase()} ${value}${note ? ` · ${note}` : ""}`);
   return el.child(h_flex().id(`${id}-text`).relative().size_full().px(6).items_center().justify_between()
     .text_size(10).text_color(STRIP.text).when(Boolean(font), (x) => x.font_family(font))
-    .child(div().child(label)).child(div().child(value)));
+    .child(div().child(label))
+    .child(h_flex().gap(6).items_center()
+      .when(Boolean(note), (x) => x.child(div().id(`${id}-note`).text_color(STRIP.dim).child(note)))
+      .child(div().child(value))));
 }
 
 /** The agent whose context the strip shows: the focused one, else the one that replied last. */
@@ -361,11 +368,14 @@ export function strip() {
   const slim = (findNode(layout(), "sidebar")?.size?.px ?? 268) < 160;
   const a = contextAgent(s);
   const u = a?.usage;
+  const mark = u?.compactAt ? (u.compactAt / u.window) * 100 : null;
   const bars = [stripBar("s-context", "CONTEXT", u ? `${shortTokens(u.context)} / ${shortTokens(u.window)}` : "–",
-    u ? (u.context / u.window) * 100 : 0, STRIP.context, font, slim)];
+    u ? (u.context / u.window) * 100 : 0, STRIP.context, font, slim, slim && u?.compactAt ? `compacts near ${shortTokens(u.compactAt)}` : "", mark)];
   for (const w of s?.quota?.windows ?? []) {
     const label = w.key === "five_hour" ? "5-HOUR" : w.key === "seven_day" ? "WEEKLY" : w.label.replace(/ weekly$/i, "").toUpperCase();
-    bars.push(stripBar(`s-${w.key}`, label, `${Math.round(w.pct)}%`, w.pct, STRIP[w.key] ?? STRIP.other, font, slim));
+    const note = w.key === "five_hour" && w.resets ? until(parseTime(w.resets)) : "";
+    const tip = slim && note ? `resets in ${note}` : note;
+    bars.push(stripBar(`s-${w.key}`, label, `${Math.round(w.pct)}%`, w.pct, limitColor(w.pct), font, slim, tip));
   }
   const claude = agents().find(isClaude);
   return v_flex().id("root").size_full().bg(t.chrome).px(slim ? 10 : 12).pt(8).pb(10).gap(8)
