@@ -3,9 +3,9 @@
 # but not its icons, so this copies instead; run it again after pulling.
 #
 #   ./install.sh            the claude-usage mod only
-#   ./install.sh --sidebar  also the sidebar widget: the my-main layout (usage
-#                           strip above Settings) and my-workspace-chrome (the
-#                           "Claude usage" button). Overwrites both if present.
+#   ./install.sh --sidebar  also the my-main layout (the usage strip above
+#                           Settings) and my-workspace-chrome (its footer).
+#                           Overwrites both if present.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 home=${HERDR_APP_HOME:-$HOME/.config/herdr-app}

@@ -1,23 +1,22 @@
-// Collects the numbers every view draws, and publishes them as one shared value.
+// Collects the numbers the sidebar strip draws, and publishes them as one shared value.
 //
-// Copies of a mod share no module state, so the popup, a docked panel and a floating
-// block would each poll on their own. Instead one copy, the collector, holds a lease
-// in the shared value and does all the work; every copy draws from shared(KEY).
+// Copies of a mod share no module state, so every layout showing the strip would poll
+// on its own. Instead one copy, the collector, holds a lease in the shared value and
+// does all the work; every copy draws from shared(KEY).
 // A copy takes the lease over when its holder has not written for LEASE_STALE ms.
 //
 // Sources, all local except the quota:
 //   ~/.claude/sessions/<pid>.json   Claude Code's own record of a running process:
 //                                   pid -> sessionId. The pid is the terminal's
 //                                   foreground process (terminals()[i].foreground).
-//   ~/.claude/projects/**/*.jsonl   transcripts; assistant lines carry message.usage.
-//                                   A session's subagents write <id>/subagents/*.jsonl.
+//   ~/.claude/projects/**/<id>.jsonl  each live agent's transcript; assistant lines
+//                                   carry message.usage, which gives its context size.
 //   api.anthropic.com/api/oauth/usage   the account's 5-hour and weekly use, with
 //                                   Claude Code's OAuth token (Keychain on macOS,
 //                                   ~/.claude/.credentials.json elsewhere).
-// What has been read is cached in <Herdr home>/claude-usage.cache.json, so a restart
-// or a new collector reads only what was written since.
-import { exec, hc, readTextFile, writeTextFile, appHome, home, agents, terminals, shared, setShared, notify, window as appWindow } from "herdr";
-import { cost } from "./pricing.js";
+// How far each transcript has been read is cached in <Herdr home>/claude-usage.cache.json,
+// so a restart or a new collector reads only what was written since.
+import { exec, readTextFile, writeTextFile, appHome, home, agents, terminals, shared, setShared, notify, window as appWindow } from "herdr";
 import { addSamples, clock, forecast, resetKey } from "./forecast.js";
 
 export const MOD = "claude-usage";
@@ -28,8 +27,6 @@ const QUOTA_BACKOFF = 300000; // after an error or an expired sign-in
 const LEASE_STALE = 100000;
 const HEARTBEAT = 45000;
 const READ_BATCH = 150e6;     // bytes per scan.sh read, to stay inside exec's 30 s
-const RECENT = 15 * 60000;    // "spending now" looks this far back
-const HISTORY_DAYS = 7;
 const SAVE_EVERY = 120000;
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const ALERTS = [80, 95];
@@ -38,7 +35,6 @@ const RUNS_OUT_SOON = 30 * 60000;
 const me = Math.random().toString(36).slice(2);
 const expand = (p) => p.replace(/^~(?=\/|$)/, home());
 const pad = (n) => String(n).padStart(2, "0");
-export const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 // The endpoint writes six fractional digits; keep three so any Date parser takes it.
 export const parseTime = (s) => (s ? new Date(String(s).replace(/(\.\d{3})\d+/, "$1")).getTime() : null);
 
@@ -101,27 +97,10 @@ async function envClaudeDir() {
   return envDir;
 }
 
-/** Stops an agent's turn: `hc interrupt` presses that program's stop key (Escape for
- *  Claude Code) and watches for the effect. With Claude Code's vim mode on, the first
- *  Escape only leaves insert mode, so a turn still running gets a second press.
- *  Returns "stopped", "still_working" or an error message. */
-export async function interrupt(address) {
-  const once = async () => {
-    const r = await hc(["interrupt", address, "--json", "--timeout", "4"]);
-    try { return JSON.parse(r.stdout).outcome ?? (r.stderr.trim() || `exit ${r.code}`); }
-    catch { return r.stderr.trim() || r.stdout.trim() || `exit ${r.code}`; }
-  };
-  try {
-    const first = await once();
-    return first === "still_working" ? await once() : first;
-  } catch (e) {
-    return String(e?.message ?? e);
-  }
-}
-
 export class Collector {
   constructor() {
-    this.files = new Map();    // path -> { offset, lastId, model, days: { date: { model: totals } }, recent: [[ms, usd]] }
+    this.files = new Map();    // path -> { offset, model, ctx: { t, at } }
+    this.paths = new Map();    // session id -> its transcript's path
     this.sessions = new Map(); // address -> { session, how }
     this.pids = new Map(); // address -> Claude Code's pid
     this.procs = new Map(); // pid -> { env, flag }
@@ -137,7 +116,7 @@ export class Collector {
     cx.timer.every(TICK, (cx) => this.tick(cx));
   }
 
-  // A closing copy (a popup going away) saves what it read and hands the lease back.
+  // A closing copy saves what it read and hands the lease back.
   async release() {
     const s = shared(KEY);
     if (s?.owner !== me) return;
@@ -165,61 +144,22 @@ export class Collector {
     const rows = await this.agentSessions(cfg);
     await this.scan(cfg, rows.map((r) => r.session).filter(Boolean));
 
-    const today = dayOf(now);
-    const day = { date: today, cost: 0, input: 0, output: 0, read: 0, write: 0, replies: 0, sessions: 0, unpriced: [], models: {} };
-    const dates = [];
-    for (let i = HISTORY_DAYS - 1; i >= 0; i--) { const d = new Date(now); d.setDate(d.getDate() - i); dates.push(dayOf(d.getTime())); }
-    const history = Object.fromEntries(dates.map((d) => [d, 0]));
-    for (const [path, f] of this.files) {
-      f.recent = f.recent.filter(([t]) => now - t < RECENT);
-      for (const [date, d] of Object.entries(f.days)) {
-        if (date in history) for (const t of Object.values(d)) history[date] += t.cost;
-      }
-      const d = f.days[today];
-      if (!d) continue;
-      if (!path.includes("/subagents/")) day.sessions++;
-      for (const [model, t] of Object.entries(d)) {
-        add(day, t);
-        const m = (day.models[model] ??= { cost: 0, tokens: 0 });
-        m.cost += t.cost; m.tokens += t.input + t.output + t.read + t.w5 + t.w1;
-        if (t.unpriced && !day.unpriced.includes(model)) day.unpriced.push(model);
-      }
-    }
-
     const usage = {};
     for (const r of rows) {
-      if (!r.session) continue;
-      const u = { session: r.session, how: r.how, model: null, cost: 0, input: 0, output: 0, read: 0, write: 0, replies: 0, unpriced: false, files: 0, recent: 0 };
-      for (const [path, f] of this.files) {
-        if (!path.endsWith(`/${r.session}.jsonl`) && !path.includes(`/${r.session}/subagents/`)) continue;
-        u.files++;
-        if (!path.includes("/subagents/") && f.model) u.model = f.model;
-        if (!path.includes("/subagents/") && f.ctx) { u.context = f.ctx.t; u.contextAt = f.ctx.at; }
-        for (const d of Object.values(f.days)) for (const t of Object.values(d)) { add(u, t); u.unpriced ||= t.unpriced; }
-        for (const [, usd] of f.recent) u.recent += usd;
-      }
-      u.cost = round(u.cost); u.recent = round(u.recent);
-      if (u.context != null) u.window = Math.max(contextWindow(u.model), u.context);
-      if (u.window) {
-        const settings = await this.settingsFor(cfg, r.cwd);
-        const proc = await this.proc(r.pid);
-        u.compactAt = compactPoint({ model: u.model, window: u.window, env: proc.env, flag: proc.flag, settings });
-      }
+      const f = r.session ? this.files.get(this.paths.get(r.session)) : null;
+      if (!f?.ctx) continue;
+      const u = { session: r.session, how: r.how, model: f.model, context: f.ctx.t, contextAt: f.ctx.at };
+      u.window = Math.max(contextWindow(u.model), u.context);
+      const settings = await this.settingsFor(cfg, r.cwd);
+      const proc = await this.proc(r.pid);
+      u.compactAt = compactPoint({ model: u.model, window: u.window, env: proc.env, flag: proc.flag, settings });
       usage[r.address] = u;
     }
-    // The agent spending most in the last 15 minutes, if any is spending at all.
-    const top = Object.entries(usage).filter(([, u]) => u.recent >= 0.01).sort((a, b) => b[1].recent - a[1].recent)[0];
 
     const quota = await this.quota(cfg, prev.quota);
     for (const w of quota.windows ?? []) w.forecast = forecast(w, quota.samples?.[w.key], now, parseTime(w.resets));
     const alerts = this.alert(quota, prev.alerts ?? {}, now);
-    const next = {
-      v: 2, demo: Boolean(cfg.demo), error: cfg.error ?? null,
-      quota, today: { ...day, cost: round(day.cost) }, usage, alerts,
-      top: top ? { address: top[0], perMin: round(top[1].recent / (RECENT / 60000)), window: RECENT / 60000 } : null,
-      history: dates.map((d) => ({ date: d, cost: round(history[d]) })),
-      demoAgents: cfg.demo ? rows : null,
-    };
+    const next = { v: 3, demo: Boolean(cfg.demo), error: cfg.error ?? null, quota, usage, alerts, demoAgents: cfg.demo ? rows : null };
     this.publish(next, prev);
     if (!cfg.demo && this.dirty && now - this.savedAt > SAVE_EVERY) await this.save().catch(() => {});
   }
@@ -296,15 +236,17 @@ export class Collector {
     return out;
   }
 
+  // Reads only the live agents' own transcripts, and only what was added since last time.
   async scan(cfg, sessions) {
     const script = `${appHome()}/mods/${MOD}/scan.sh`;
-    const first = new Date(); first.setHours(0, 0, 0, 0); first.setDate(first.getDate() - (HISTORY_DAYS - 1));
-    const mins = Math.ceil((Date.now() - first.getTime()) / 60000) + 1;
-    const listed = await exec("sh", [script, "list", `${cfg.claude}/projects`, String(mins), ...new Set(sessions)], { cwd: home() });
+    this.paths = new Map(); // session id -> its transcript's path
     const sizes = new Map();
-    for (const line of listed.stdout.split("\n")) {
-      const m = /^\s*(\d+)\s+(\/.*\.jsonl)$/.exec(line);
-      if (m) sizes.set(m[2], Number(m[1]));
+    if (sessions.length) {
+      const listed = await exec("sh", [script, "list", `${cfg.claude}/projects`, ...new Set(sessions)], { cwd: home() });
+      for (const line of listed.stdout.split("\n")) {
+        const m = /^\s*(\d+)\s+(\/.*\/([^/]+)\.jsonl)$/.exec(line);
+        if (m) { sizes.set(m[2], Number(m[1])); this.paths.set(m[3], m[2]); }
+      }
     }
     for (const path of [...this.files.keys()]) if (!sizes.has(path)) { this.files.delete(path); this.dirty = true; }
 
@@ -318,7 +260,7 @@ export class Collector {
     };
     for (const [path, size] of sizes) {
       let f = this.files.get(path);
-      if (!f || size < f.offset) this.files.set(path, (f = { offset: 0, lastId: null, model: null, days: {}, recent: [] }));
+      if (!f || size < f.offset) this.files.set(path, (f = { offset: 0, model: null, ctx: null }));
       if (size === f.offset) continue;
       batch.push([path, String(f.offset), String(size)]);
       bytes += size - f.offset;
@@ -336,25 +278,16 @@ export class Collector {
       if (cols[0] === "#file") { f = this.files.get(cols[1]) ?? null; continue; }
       if (!f) continue;
       if (cols[0] === "#used") { f.offset += Number(cols[1]) || 0; continue; }
-      // One reply is written as several lines with the same id and the same usage.
-      const [id, model, ts, ...n] = cols;
-      if (id === f.lastId) continue;
-      f.lastId = id;
-      f.model = model;
+      const [, model, ts, ...n] = cols;
       const [input, output, read, w5, w1] = n.slice(0, 5).map((x) => Number(x) || 0);
-      const usd = cost(model, input, output, read, w5, w1, n[5]);
       const when = parseTime(ts) || now;
-      const d = (f.days[dayOf(when)] ??= {});
-      const t = (d[model] ??= { cost: 0, input: 0, output: 0, read: 0, w5: 0, w1: 0, replies: 0, unpriced: false });
-      t.cost += usd ?? 0; t.unpriced ||= usd === null;
-      t.input += input; t.output += output; t.read += read; t.w5 += w5; t.w1 += w1; t.replies++;
+      f.model = model;
       // How full the context is after this reply: what it read plus what it wrote.
       if (!f.ctx || when >= f.ctx.at) f.ctx = { t: input + read + w5 + w1 + output, at: when };
-      if (usd && now - when < RECENT) f.recent.push([when, usd]);
     }
   }
 
-  // The cache holds each file's offset and its per-day totals, nothing of the content.
+  // The cache holds each transcript's offset, model and context size, nothing of the content.
   async load(root) {
     this.cacheRoot = root;
     const path = `${appHome()}/claude-usage.cache.json`;
@@ -362,18 +295,16 @@ export class Collector {
     this.cache = r?.code === 0 ? r.stdout : null;
     let c = null;
     try { c = this.cache ? JSON.parse(this.cache) : null; } catch {}
-    if (c?.v !== 2 || c.root !== root) return; // v2 adds each transcript's context size
-    for (const [p, f] of Object.entries(c.files ?? {})) {
-      this.files.set(p, { offset: f.o, lastId: f.i, model: f.m, days: f.d ?? {}, recent: f.r ?? [], ctx: f.c ?? null });
-    }
+    if (c?.v !== 3 || c.root !== root) return; // v3 drops the per-day cost totals
+    for (const [p, f] of Object.entries(c.files ?? {})) this.files.set(p, { offset: f.o, model: f.m, ctx: f.c ?? null });
   }
 
   async save() {
     if (!this.cacheRoot) return;
     const path = `${appHome()}/claude-usage.cache.json`;
     const files = {};
-    for (const [p, f] of this.files) files[p] = { o: f.offset, i: f.lastId, m: f.model, d: f.days, r: f.recent, c: f.ctx ?? null };
-    const text = JSON.stringify({ v: 2, root: this.cacheRoot, files });
+    for (const [p, f] of this.files) files[p] = { o: f.offset, m: f.model, c: f.ctx };
+    const text = JSON.stringify({ v: 3, root: this.cacheRoot, files });
     try {
       await writeTextFile(path, text, this.cache ?? null);
     } catch {
@@ -452,13 +383,6 @@ export class Collector {
     }
     return next;
   }
-}
-
-const round = (n) => Math.round(n * 1e4) / 1e4;
-
-function add(into, t) {
-  into.cost += t.cost; into.input += t.input; into.output += t.output;
-  into.read += t.read; into.write += t.w5 + t.w1; into.replies += t.replies;
 }
 
 // Claude Code's own sign-in. The token stays in this function: it is sent to

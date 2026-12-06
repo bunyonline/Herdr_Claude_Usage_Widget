@@ -1,17 +1,16 @@
 #!/bin/sh
 # The mod's only reader of transcripts. Two commands:
-#   scan.sh list <projects dir> <minutes> [session id...]
-#     size and path of every transcript written in the last <minutes>, and of
-#     every file (main and subagents/) of the named sessions.
+#   scan.sh list <projects dir> <session id>...
+#     size and path of each named session's transcript.
 #   scan.sh read <scan.awk> <path> <offset> <size> [<path> <offset> <size>...]
 #     the usage records in bytes offset..size of each file, after a "#file" line.
 set -f  # session patterns below must reach find unexpanded
 cmd=$1; shift
 case $cmd in
 list)
-  root=$1; mins=$2; shift 2
-  [ -d "$root" ] || exit 0
-  set -- "$root" -name '*.jsonl' -type f '(' -mmin "-$mins" $(for s in "$@"; do printf ' -o -path */%s.jsonl -o -path */%s/subagents/*' "$s" "$s"; done) ')' -exec wc -c '{}' +
+  root=$1; shift
+  [ -d "$root" ] && [ $# -gt 0 ] || exit 0
+  set -- "$root" -name '*.jsonl' -type f '(' -false $(for s in "$@"; do printf ' -o -path */%s.jsonl' "$s"; done) ')' -exec wc -c '{}' +
   find "$@" 2>/dev/null
   ;;
 read)

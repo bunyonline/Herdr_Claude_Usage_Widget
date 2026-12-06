@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout, openOverlay, closeOverlay } from "herdr";
+import { theme, run, props, window, shared, setShared, updates, layout } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -23,23 +23,7 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-// The sidebar's Claude usage button: opens the panel as a popup, or closes it.
-// A click on the button while it's open also counts as a click outside, which
-// closes it first; the time check keeps that click from opening it again.
-function toggleUsage() {
-  const b = shared("claude-usage.button") ?? {};
-  if (b.overlay) { closeOverlay(b.overlay); setShared("claude-usage.button", { overlay: null, closed: Date.now() }); return; }
-  if (Date.now() - (b.closed ?? 0) < 400) return;
-  // Always the same spot: just right of the sidebar, level with the top of the panes.
-  const x = (find(layout(), "sidebar")?.size?.px ?? 268) + 8;
-  openOverlay({ mod: "claude-usage", props: { view: "panel" }, kind: "popup", width: 400, height: 560, at: { x, y: 50 } });
-}
-
 export default class WorkspaceChrome extends View {
-  init() {
-    // A popup doesn't survive a restart, so forget one left open.
-    if (props()?.footer) setShared("claude-usage.button", { overlay: null });
-  }
   button(id, label, action) {
     const t = theme();
     return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -59,8 +43,7 @@ export default class WorkspaceChrome extends View {
         .when(collapsed, el => el.px(0).items_center())
         .child(row("settings", "settings", "Settings", false, () => run("app.settings"))
           .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
-        .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" })))
-        .child(row("claude-usage", "gauge", "Claude usage", false, toggleUsage));
+        .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" })));
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))
