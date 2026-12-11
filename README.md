@@ -1,5 +1,7 @@
 # Herdr Claude Usage Widget
 
+Buny's note: This is very much vibe coded. I am releasing this since I dont see any further upgrade for this and I have since moved away from herdr. Feel free to f*ck around with this repo. Fix it however you like. I will check on this once in a while.
+
 How much of your Claude limits your agents are using, inside the [Herdr](https://herdr.dev) desktop app.
 
 Based on [cunderw/herdr-claude-usage](https://github.com/cunderw/herdr-claude-usage), cut down to one small widget: a **usage strip** in the sidebar, above Settings, always visible.
